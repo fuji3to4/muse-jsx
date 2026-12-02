@@ -23,7 +23,7 @@ interface SimOptions {
     nSamples: number;
     packetsPerNotification: number;
     durationMs: number;
-    latency: () => number;
+    latency: (elapsedMs: number) => number;
 }
 
 /**
@@ -41,7 +41,7 @@ function simulate(clock: StreamClock, o: SimOptions): Array<[number, number]> {
             (_, j) => t0 + (k + j) * o.nSamples * truePeriod,
         );
         const lastSampleOfBundle = bundle[bundle.length - 1] + (o.nSamples - 1) * truePeriod;
-        const arrival = lastSampleOfBundle + o.latency();
+        const arrival = lastSampleOfBundle + o.latency(lastSampleOfBundle - t0);
         bundle.forEach((trueBase, j) => {
             const samplesAfter = (bundle.length - 1 - j) * o.nSamples;
             out.push([trueBase, clock.next(arrival, o.nSamples, samplesAfter)]);
@@ -240,6 +240,94 @@ describe('StreamClock', () => {
                 prevLastSample = base + period;
             }
             expect(Math.abs(errorAt2MinAfter)).toBeLessThan(50);
+        });
+    });
+
+    describe('phase tracking (stamp - true sample time, floor latency 20 ms)', () => {
+        const meanError = (result: Array<[number, number]>, fromMs: number) => {
+            const tail = result.filter(([t]) => t > 1_000_000 + fromMs);
+            return tail.reduce((s, [t, b]) => s + (b - t), 0) / tail.length;
+        };
+        const optics = (latency: (elapsedMs: number) => number, trueRateHz = 64, durationMs = 150_000) => ({
+            trueRateHz,
+            nominalRateHz: 64,
+            nSamples: 3,
+            packetsPerNotification: 3,
+            durationMs,
+            latency,
+        });
+
+        it('does not end up early after the latency floor drops by 60 ms', () => {
+            const clock = new StreamClock(64);
+            const rand = makeRand(11);
+            const result = simulate(
+                clock,
+                optics((t) => (t < 30_000 ? 60 : 0) + 20 + rand() * 40),
+            );
+            const err = meanError(result, 90_000);
+            expect(err).toBeGreaterThan(-5);
+            expect(err).toBeLessThan(40);
+        });
+
+        it('holds real time when the latency floor rises by 120 ms (a latency step is not a rate change)', () => {
+            const clock = new StreamClock(64);
+            const rand = makeRand(12);
+            const result = simulate(
+                clock,
+                optics((t) => (t < 30_000 ? 0 : 120) + 20 + rand() * 40),
+            );
+            const err = meanError(result, 90_000);
+            expect(err).toBeGreaterThan(-5);
+            expect(err).toBeLessThan(40);
+        });
+
+        it('never publishes a period estimate further from the true one than nominal is (startup anomaly)', () => {
+            const clock = new StreamClock(64);
+            const rand = makeRand(13);
+            const truePeriod = 1000 / 64.4;
+            let worst = 0;
+            let biggestUpdate = 0;
+            let previousPeriod = clock.periodMs;
+            const latency = (t: number) => {
+                worst = Math.max(worst, Math.abs(clock.periodMs - truePeriod));
+                biggestUpdate = Math.max(biggestUpdate, Math.abs(clock.periodMs - previousPeriod));
+                previousPeriod = clock.periodMs;
+                return (t < 3000 ? 0 : 100) + 20 + rand() * 40;
+            };
+            simulate(clock, optics(latency, 64.4, 90_000));
+            expect(worst).toBeLessThanOrEqual(Math.abs(15.625 - truePeriod) + 15.625 * 0.002);
+            // each published change is at most 0.1% of nominal
+            expect(biggestUpdate).toBeLessThanOrEqual(15.625 * 0.001 + 1e-9);
+            expect(clock.periodMs).toBeCloseTo(truePeriod, 2);
+        });
+
+        it('stays bounded by the 1 s resync when the true rate is outside the ±2% estimate clamp', () => {
+            for (const trueRateHz of [64 * 1.03, 64 * 0.97]) {
+                const clock = new StreamClock(64);
+                const rand = makeRand(14);
+                const result = simulate(
+                    clock,
+                    optics(() => 20 + rand() * 40, trueRateHz, 300_000),
+                );
+                const tail = result.filter(([t]) => t > 1_000_000 + 30_000);
+                const maxAbs = Math.max(...tail.map(([t, b]) => Math.abs(b - t)));
+                expect(maxAbs).toBeLessThan(1100);
+            }
+        });
+
+        it('keeps every sample ordered when packet sizes vary within a stream', () => {
+            const clock = new StreamClock(64);
+            const p = 1000 / 64;
+            let trueTime = 1_000_000;
+            let prev: { base: number; n: number } | null = null;
+            for (let k = 0; k < 2000; k++) {
+                const n = k % 2 === 0 ? 5 : 1;
+                const arrival = trueTime + (n - 1) * p + 20;
+                const base = clock.next(arrival, n);
+                if (prev) expect(base).toBeGreaterThan(prev.base + (prev.n - 1) * clock.periodMs);
+                prev = { base, n };
+                trueTime += n * p;
+            }
         });
     });
 });

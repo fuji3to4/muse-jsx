@@ -174,15 +174,30 @@ The logic now lives in `src/lib/stream-clock.ts` (`StreamClock`, one per sensor 
   notification**.
 - Steps use the **estimated** period: every 1 s the least-latency packet (minimum of
   `arrival − samples × nominal period`) is recorded; after 10 windows a least-squares slope over
-  the last 60 gives the effective period (clamped to ±2% of nominal).
+  the last 60 gives the effective period (clamped to ±2% of nominal, and moved by at most 0.1%
+  of nominal per window so a disturbed early fit is not published as-is).
 - When the clock is ahead of arrival, the step is shortened **only by the lead**, capped at 2% of
   the step (e.g. 3.906 → ≥3.75 ms for 2-sample EEG, ≥3.59 ms for 4-sample EEG).
 - Resync after >1 s lag also clears the estimator windows (dropped data breaks the
   sample-count/time relation).
 
-Each EEG / ACC_GYRO / OPTICAL reading now carries `samplePeriodMs` (the period used for that
-packet). `zipSamples` uses it for intra-packet spacing; consumers that interpolate ACC_GYRO or
-OPTICAL samples themselves should use it instead of `1000 / 64` or `1000 / 52`.
+- A **latency step** (the per-window change of the minimum `arrival − stamp` jumping by more than
+  40 ms) also clears the estimator windows. Otherwise a sudden drop in BLE latency was corrected
+  twice — once by the slew and again by a falsely shorter period — leaving stamps permanently
+  *earlier* than the true sample time (reviewed: −55 ms after a 60 ms drop).
+- A clock that is behind is **not** pulled forward (only the 1 s resync does that): arrival times
+  cannot tell a lagging clock from higher latency, and following latency would stamp samples late.
+- Each step spans the **previous** packet's sample count, so streams whose packet sizes vary stay
+  ordered.
+
+Each EEG / ACC_GYRO / OPTICAL reading carries `samplePeriodMs`: the estimated period after this
+packet's update, which is also the period of the next step. For EEG, `samples[i]` is at
+`timestamp + i * samplePeriodMs` (`zipSamples` does this). ACC_GYRO and OPTICAL emit one reading
+per sample with the packet's timestamp; the i-th reading sharing a timestamp is at
+`timestamp + i * samplePeriodMs`. Use it instead of `1000 / 64` or `1000 / 52`.
 
 Replaying the five field logs, after the first 20 s the share of packet boundaries more than 1%
-off the estimated spacing is ≤1.2% for EEG and ≤1.4% for optics.
+off the estimated spacing is ≤1.4% for EEG and ≤2.1% for optics.
+
+Known limits: a true rate outside ±2% of nominal, or losing more than 2% of packets, falls back to
+the 1 s resync sawtooth; a latency drop smaller than 40 ms can still bias the estimate briefly.
