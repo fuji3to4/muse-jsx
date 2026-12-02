@@ -115,4 +115,13 @@ describe('zipSamples', () => {
             { index: 50, timestamp: 5011.71875, data: [0.04, NaN, 2.04, 3.04, 4.04] },
         ]);
     });
+
+    it('spaces samples by the reading samplePeriodMs when provided', async () => {
+        const input = of(
+            { index: 7, timestamp: 2000, electrode: 0, samples: [1, 2], samplePeriodMs: 4 },
+            { index: 7, timestamp: 2000, electrode: 1, samples: [3, 4], samplePeriodMs: 4 },
+        );
+        const result = await firstValueFrom(zipSamples(input).pipe(toArray()));
+        expect(result.map((r) => r.timestamp)).toEqual([2000, 2004]);
+    });
 });

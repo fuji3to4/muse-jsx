@@ -37,7 +37,7 @@ export function zipSamples(eegReadings: Observable<EEGReading>): Observable<EEGS
                 return {
                     data,
                     index: readings[0].index,
-                    timestamp: readings[0].timestamp + (index * 1000) / EEG_FREQUENCY,
+                    timestamp: readings[0].timestamp + index * (readings[0].samplePeriodMs ?? 1000 / EEG_FREQUENCY),
                 };
             });
             return from(result);

@@ -19,16 +19,13 @@ import type {
 import { parseControl } from './lib/muse-parse';
 import { decodeResponse, observableCharacteristic } from './lib/muse-utils';
 import { parseAthenaNotification } from './lib/athena-parser';
+import { StreamClock } from './lib/stream-clock';
 
 export { channelNames, opticalChannelNames, selectOpticsChannels } from './lib/athena-parser';
 
 export const MUSE_SERVICE = 0xfe8d;
 
 // Athena BLE UUIDs
-// While the stream clock is ahead of real arrival time, each packet step is shortened by
-// this fraction (~20 ms of correction per second of data) instead of jumping backward.
-const TIMESTAMP_SLEW_FRACTION = 0.02;
-
 const ATHENA_CONTROL_CHAR_UUID = '273e0001-4c4d-454d-96be-f03bac821358';
 const ATHENA_SENSOR_CHAR_UUIDS = [
     '273e0013-4c4d-454d-96be-f03bac821358', // UNIVERSAL / combined sensors
@@ -88,9 +85,7 @@ export class MuseAthenaClient {
 
     // Timestamp tracking state - last real arrival time per sensor type (matches
     // BrainFlow's get_sample_timestamp / reset_timestamps).
-    private lastEegTimestamp: number | null = null;
-    private lastAccGyroTimestamp: number | null = null;
-    private lastOpticalTimestamp: number | null = null;
+    private clocks = new Map<string, StreamClock>();
 
     // Per-sensor-type sequential index. `AthenaParsedBlock.packageNum` is a physical
     // BLE-packet-level sequence number shared across every sensor type in a notification,
@@ -210,7 +205,7 @@ export class MuseAthenaClient {
 
     /**
      * Host wall-clock time in epoch milliseconds. Sample timestamps do not take their
-     * spacing from this (see getPacketBaseTimestamp); it only anchors the stream clock to
+     * spacing from this (see StreamClock); it only anchors the stream clock to
      * real time, and keeps data, markers and external logs on one time base.
      */
     private nowMs(): number {
@@ -218,71 +213,40 @@ export class MuseAthenaClient {
     }
 
     private resetTimestampState(): void {
-        this.lastEegTimestamp = null;
-        this.lastAccGyroTimestamp = null;
-        this.lastOpticalTimestamp = null;
+        this.clocks.clear();
         this.eegIndexCounter = 0;
         this.accGyroIndexCounter = 0;
         this.opticalIndexCounter = 0;
     }
 
-    /**
-     * Timestamp of the first sample of a packet. Advances at the nominal rate
-     * (lastTimestamp + nSamples / rateHz) and never moves backward: several packets
-     * often arrive in one BLE notification with the same arrival time, so arrival
-     * time cannot be used to pull the clock back.
-     *
-     * Arrival time is only used to keep the clock near real time:
-     * - clock lags arrival by more than 1 second (stall, dropped data): resync to
-     *   arrival, still after the previous packet;
-     * - clock is ahead of arrival (the packet's last sample would be stamped after it
-     *   arrived, e.g. after a buffered burst following a stall): shorten the step by
-     *   TIMESTAMP_SLEW_FRACTION so the clock converges back without going backward.
-     */
-    private getPacketBaseTimestamp(
-        lastTimestamp: number | null,
-        currentTimestamp: number,
-        nSamples: number,
-        rateHz: number,
-    ): number {
-        const period = 1000 / rateHz;
-        const backdated = currentTimestamp - (nSamples - 1) * period;
-        if (lastTimestamp === null) {
-            return backdated;
+    private getClock(type: string, rateHz: number): StreamClock {
+        let clock = this.clocks.get(type);
+        if (!clock) {
+            clock = new StreamClock(rateHz);
+            this.clocks.set(type, clock);
         }
-        const next = lastTimestamp + nSamples * period;
-        if (currentTimestamp - lastTimestamp > 1000) {
-            return Math.max(backdated, next);
-        }
-        if (next + (nSamples - 1) * period > currentTimestamp) {
-            return lastTimestamp + nSamples * period * (1 - TIMESTAMP_SLEW_FRACTION);
-        }
-        return next;
+        return clock;
     }
 
     private parseAthenaPacketForType<T>(packet: Uint8Array, targetType: string): Observable<T> {
         return new Observable<T>((observer) => {
-            const physicalPackets = parseAthenaNotification(packet);
-
-            for (const physicalPacket of physicalPackets) {
-                const matchingBlocks = physicalPacket.blocks.filter((block) => block.type === targetType);
-                if (matchingBlocks.length === 0) continue;
-
+            const matchingBlocks = parseAthenaNotification(packet).flatMap((physicalPacket) =>
+                physicalPacket.blocks.filter((block) => block.type === targetType),
+            );
+            if (matchingBlocks.length > 0) {
+                // every packet in one notification arrived together; later packets hold newer samples
                 const hostTimestamp = this.nowMs();
+                let samplesAfter = matchingBlocks.reduce((sum, block) => sum + block.samples, 0);
 
                 for (const block of matchingBlocks) {
                     const { entries, samples, freqHz } = block;
+                    samplesAfter -= samples;
+                    const clock = this.getClock(targetType, freqHz);
+                    const packetTimestamp = clock.next(hostTimestamp, samples, samplesAfter);
+                    const samplePeriodMs = clock.periodMs;
 
                     if (targetType === 'EEG') {
                         const eventIndex = this.eegIndexCounter++;
-                        const packetTimestamp = this.getPacketBaseTimestamp(
-                            this.lastEegTimestamp,
-                            hostTimestamp,
-                            samples,
-                            freqHz,
-                        );
-                        this.lastEegTimestamp = packetTimestamp;
-
                         for (const entry of entries) {
                             const allSamples = entry.data;
                             const channels = allSamples.length / samples;
@@ -295,19 +259,12 @@ export class MuseAthenaClient {
                                     electrode: ch,
                                     timestamp: packetTimestamp,
                                     samples: samplesArr,
+                                    samplePeriodMs,
                                 } as unknown as T);
                             }
                         }
                     } else if (targetType === 'ACC_GYRO') {
                         const eventIndex = this.accGyroIndexCounter++;
-                        const packetTimestamp = this.getPacketBaseTimestamp(
-                            this.lastAccGyroTimestamp,
-                            hostTimestamp,
-                            samples,
-                            freqHz,
-                        );
-                        this.lastAccGyroTimestamp = packetTimestamp;
-
                         for (let i = 0; i < samples; i++) {
                             const accEntry = entries[i * 2];
                             const gyroEntry = entries[i * 2 + 1];
@@ -321,19 +278,12 @@ export class MuseAthenaClient {
                                         y: gyroEntry?.data[1] || 0,
                                         z: gyroEntry?.data[2] || 0,
                                     },
+                                    samplePeriodMs,
                                 } as unknown as T);
                             }
                         }
                     } else if (targetType === 'OPTICAL') {
                         const eventIndex = this.opticalIndexCounter++;
-                        const packetTimestamp = this.getPacketBaseTimestamp(
-                            this.lastOpticalTimestamp,
-                            hostTimestamp,
-                            samples,
-                            freqHz,
-                        );
-                        this.lastOpticalTimestamp = packetTimestamp;
-
                         for (let i = 0; i < samples; i++) {
                             const optEntry = entries[i];
                             if (optEntry && optEntry.type === 'OPTICAL') {
@@ -341,6 +291,7 @@ export class MuseAthenaClient {
                                     index: eventIndex,
                                     timestamp: packetTimestamp,
                                     samples: optEntry.data,
+                                    samplePeriodMs,
                                 } as unknown as T);
                             }
                         }

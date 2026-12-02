@@ -156,3 +156,33 @@ Known properties:
   `(1 - 0.02 * nSamples) * period` (e.g. 0.96 period for EEG, 0.94 for optics).
 - A clock that lags real time (device crystal slower than nominal) is only corrected by the 1 s
   resync: about 0.36 s per hour at 100 ppm, a few ms over a few minutes.
+
+## Update (2026-12-02, later): `StreamClock` — rate estimation and proportional slew
+
+Field logs replayed through the rules above showed the 2% slew firing on ~10% of EEG packets and
+25–40% of optics packets. Two causes:
+
+1. **Cold start.** One notification carries 3–7 EEG packets; backdating from the *first* one
+   started the clock ahead by up to ~50 ms.
+2. **Optics rate.** The lower envelope of arrival times shows the optical stream runs at
+   ~64.34–64.44 Hz, not 64 Hz, so a 15.625 ms clock gains 5–7 ms per second. (EEG measured
+   255.88–256.03 Hz.)
+
+The logic now lives in `src/lib/stream-clock.ts` (`StreamClock`, one per sensor type):
+
+- Cold start backdates over this packet **and every later sample of the stream in the same
+  notification**.
+- Steps use the **estimated** period: every 1 s the least-latency packet (minimum of
+  `arrival − samples × nominal period`) is recorded; after 10 windows a least-squares slope over
+  the last 60 gives the effective period (clamped to ±2% of nominal).
+- When the clock is ahead of arrival, the step is shortened **only by the lead**, capped at 2% of
+  the step (e.g. 3.906 → ≥3.75 ms for 2-sample EEG, ≥3.59 ms for 4-sample EEG).
+- Resync after >1 s lag also clears the estimator windows (dropped data breaks the
+  sample-count/time relation).
+
+Each EEG / ACC_GYRO / OPTICAL reading now carries `samplePeriodMs` (the period used for that
+packet). `zipSamples` uses it for intra-packet spacing; consumers that interpolate ACC_GYRO or
+OPTICAL samples themselves should use it instead of `1000 / 64` or `1000 / 52`.
+
+Replaying the five field logs, after the first 20 s the share of packet boundaries more than 1%
+off the estimated spacing is ≤1.2% for EEG and ≤1.4% for optics.

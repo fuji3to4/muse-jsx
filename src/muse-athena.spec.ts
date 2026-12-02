@@ -169,135 +169,15 @@ describe('MuseAthenaClient', () => {
         }
     });
 
-    describe('getPacketBaseTimestamp', () => {
-        it('backdates from current time on the first packet (last === null)', () => {
-            const client = new MuseAthenaClient() as any;
-            const result = client.getPacketBaseTimestamp(null, 1000, 4, 256);
-            expect(result).toBeCloseTo(1000 - (3 * 1000) / 256, 6);
-        });
-
-        it('interpolates forward from last timestamp by a full packet worth of samples at the nominal rate', () => {
-            const client = new MuseAthenaClient() as any;
-            // nominal step for a 4-sample packet at 256Hz is (4*1000)/256 ~= 15.6ms
-            const result = client.getPacketBaseTimestamp(1000, 1100, 4, 256);
-            expect(result).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
-        });
-
-        it('force-resyncs to current time when the gap since the last packet exceeds 1 second', () => {
-            const client = new MuseAthenaClient() as any;
-            // a 1500ms gap implies a real disconnect/stall, not just BLE jitter -- treat it like a fresh start
-            const result = client.getPacketBaseTimestamp(1000, 2500, 4, 256);
-            expect(result).toBeCloseTo(2500 - (3 * 1000) / 256, 6);
-        });
-
-        it('never goes backward when arrival equals or precedes the last base', () => {
-            const client = new MuseAthenaClient() as any;
-            const prevLastSample = 1000 + (3 * 1000) / 256;
-            for (const arrival of [1000, 990]) {
-                const base = client.getPacketBaseTimestamp(1000, arrival, 4, 256);
-                expect(base).toBeGreaterThan(prevLastSample);
-                // clock is ahead of arrival -> packet step shrinks by 2% to slew back toward real time
-                expect(base).toBeCloseTo(1000 + ((4 * 1000) / 256) * 0.98, 6);
-            }
-        });
-
-        it('slews (2% shorter step) instead of jumping back when a packet arrives early (optics 64Hz x3)', () => {
-            const client = new MuseAthenaClient() as any;
-            // packet0 base 1000 -> its last sample is at 1031.25; packet1 arrives early at 1030
-            const base = client.getPacketBaseTimestamp(1000, 1030, 3, 64);
-            expect(base).toBeCloseTo(1000 + 46.875 * 0.98, 6);
-            expect(base).toBeGreaterThan(1031.25);
-        });
-
-        it('keeps exact nominal spacing while the clock is behind arrival', () => {
-            const client = new MuseAthenaClient() as any;
-            // next packet's last sample would be 1000 + 5 * 15.625 = 1078.125 <= arrival 1080
-            expect(client.getPacketBaseTimestamp(1000, 1080, 3, 64)).toBeCloseTo(1046.875, 6);
-        });
-
-        it('recovers real time after a buffered burst following a 1.5s stall', () => {
-            const client = new MuseAthenaClient() as any;
-            const nSamples = 2;
-            const rateHz = 256;
-            const period = 1000 / rateHz;
-            const step = nSamples * period;
-            const latency = 20;
-            const t0 = 1_000_000;
-            const stallStart = t0 + 10_000;
-            const stallEnd = stallStart + 1500;
-            let last: number | null = null;
-            let prevLastSample = -Infinity;
-            let errorAt2MinAfter = NaN;
-            for (let k = 0; k * step < 200_000; k++) {
-                const trueBase = t0 + k * step;
-                const sampledAt = trueBase + (nSamples - 1) * period;
-                // packets sampled during the stall are buffered and delivered together at its end
-                const arrival = sampledAt >= stallStart && sampledAt < stallEnd ? stallEnd : sampledAt + latency;
-                const base: number = client.getPacketBaseTimestamp(last, arrival, nSamples, rateHz);
-                expect(base).toBeGreaterThan(prevLastSample);
-                expect(Math.abs(base - trueBase)).toBeLessThan(1600);
-                if (Number.isNaN(errorAt2MinAfter) && trueBase >= stallEnd + 120_000) {
-                    errorAt2MinAfter = base - trueBase;
-                }
-                prevLastSample = base + (nSamples - 1) * period;
-                last = base;
-            }
-            expect(Math.abs(errorAt2MinAfter)).toBeLessThan(50);
-        });
-
-        it('resync after a >1s gap is still later than the previous packet', () => {
-            const client = new MuseAthenaClient() as any;
-            const base = client.getPacketBaseTimestamp(1000, 2001.5, 3, 64);
-            expect(base).toBeCloseTo(2001.5 - (2 * 1000) / 64, 6);
-            expect(base).toBeGreaterThanOrEqual(1000 + (3 * 1000) / 64);
-        });
-
-        it('stays monotonic and bounded over 1 hour of jittered 64Hz arrivals', () => {
-            const client = new MuseAthenaClient() as any;
-            const nSamples = 3;
-            const rateHz = 64;
-            const period = 1000 / rateHz;
-            const nPackets = (rateHz * 3600) / nSamples;
-            for (const rateErr of [-100e-6, 0, 100e-6]) {
-                // mulberry32 -- deterministic jitter
-                let seed = 12345;
-                const rand = () => {
-                    seed = (seed + 0x6d2b79f5) | 0;
-                    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-                    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-                    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-                };
-                const t0 = 1_000_000;
-                let last: number | null = null;
-                let maxError = 0;
-                let monotonic = true;
-                for (let k = 0; k < nPackets; k++) {
-                    const trueBase = t0 + (k * nSamples * period) / (1 + rateErr);
-                    const arrival = trueBase + (nSamples - 1) * period + rand() * 50;
-                    const base: number = client.getPacketBaseTimestamp(last, arrival, nSamples, rateHz);
-                    if (last !== null && base < last + nSamples * period * 0.98 - 1e-9) monotonic = false;
-                    maxError = Math.max(maxError, Math.abs(base - trueBase));
-                    last = base;
-                }
-                expect(monotonic).toBe(true);
-                // -100ppm: clock falls behind ~360ms/h (only corrected by the 1s resync) + 50ms jitter
-                expect(maxError).toBeLessThan(450);
-            }
-        });
-    });
-
     describe('timestamp reset lifecycle', () => {
-        it('resets all three timestamp fields to null', () => {
+        it('drops all per-stream clocks on reset', () => {
             const client = new MuseAthenaClient() as any;
-            client.lastEegTimestamp = 123;
-            client.lastAccGyroTimestamp = 456;
-            client.lastOpticalTimestamp = 789;
+            client.clocks.set('EEG', {});
+            client.clocks.set('OPTICAL', {});
 
             client.resetTimestampState();
 
-            expect(client.lastEegTimestamp).toBeNull();
-            expect(client.lastAccGyroTimestamp).toBeNull();
-            expect(client.lastOpticalTimestamp).toBeNull();
+            expect(client.clocks.size).toBe(0);
         });
 
         it('resets all three per-sensor-type index counters to zero', () => {
@@ -642,6 +522,40 @@ describe('MuseAthenaClient', () => {
             await client.injectMarker('x');
 
             expect(markers).toEqual([123_456.5]);
+        });
+
+        it('cold start backdates over every packet of the stream in the first notification', async () => {
+            const { client, dispatch } = await connectClient();
+            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const bases: number[] = [];
+            client.eegReadings.subscribe((r) => {
+                if (r.electrode === 0) bases.push(r.timestamp);
+            });
+
+            // two 2-sample EEG packets in one notification: the 4th sample was taken by arrival
+            dispatch(concat(buildPacket(0x12, 28, 1), buildPacket(0x12, 28, 2)));
+
+            expect(bases).toHaveLength(2);
+            expect(bases[0]).toBeCloseTo(1_000_000 - (3 * 1000) / 256, 6);
+            expect(bases[1]).toBeCloseTo(1_000_000 - 1000 / 256, 6);
+        });
+
+        it('readings carry the stream clock sample period (nominal until estimated)', async () => {
+            const { client, dispatch } = await connectClient();
+            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const periods: Record<string, number[]> = { eeg: [], optics: [], acc: [] };
+            client.eegReadings.subscribe((r) => periods.eeg.push(r.samplePeriodMs as number));
+            client.opticalReadings.subscribe((r) => periods.optics.push(r.samplePeriodMs as number));
+            client.accGyroReadings.subscribe((r) => periods.acc.push(r.samplePeriodMs as number));
+
+            dispatch(concat(buildPacket(0x12, 28, 1), buildPacket(0x34, 30, 2), buildPacket(0x47, 36, 3)));
+
+            expect(periods.eeg.length).toBeGreaterThan(0);
+            expect(periods.optics.length).toBeGreaterThan(0);
+            expect(periods.acc.length).toBeGreaterThan(0);
+            periods.eeg.forEach((p) => expect(p).toBeCloseTo(1000 / 256, 9));
+            periods.optics.forEach((p) => expect(p).toBeCloseTo(1000 / 64, 9));
+            periods.acc.forEach((p) => expect(p).toBeCloseTo(1000 / 52, 9));
         });
 
         it('nowMs reads the wall clock (Date.now) so data, markers and external logs share one time base', () => {
