@@ -1,6 +1,6 @@
 # muse-jsx
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21670283.svg)](https://doi.org/10.5281/zenodo.21670283)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24743305.svg)](https://doi.org/10.5281/zenodo.24743305)
 [![npm version](https://img.shields.io/npm/v/muse-jsx.svg)](https://www.npmjs.com/package/muse-jsx)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GitHub Release](https://img.shields.io/github/v/release/fuji3to4/muse-jsx.svg)](https://github.com/fuji3to4/muse-jsx/releases)
@@ -231,7 +231,7 @@ If you use this project in research or publications, please cite:
 
 Citation is appreciated when this software meaningfully contributes to your research outputs.
 
-Fujii, S. (2026). muse-jsx (Version v0.3.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21670283
+Fujii, S. (2026). muse-jsx (Version v0.4.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24743305
 Repository: https://github.com/fuji3to4/muse-jsx
 
 BibTeX:
@@ -239,12 +239,12 @@ BibTeX:
 ```bibtex
 @software{fujii_2026_muse_jsx,
   author       = {Satoshi Fujii},
-  title        = {fuji3to4/muse-jsx: v0.3.1},
+  title        = {fuji3to4/muse-jsx: v0.4.0},
   year         = {2026},
   publisher    = {Zenodo},
-  version      = {v0.3.1},
-  doi          = {10.5281/zenodo.21670283},
-  url          = {https://doi.org/10.5281/zenodo.21670283}
+  version      = {v0.4.0},
+  doi          = {10.5281/zenodo.24743305},
+  url          = {https://doi.org/10.5281/zenodo.24743305}
 }
 ```
 
