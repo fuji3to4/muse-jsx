@@ -125,3 +125,27 @@ After implementation, verify:
 - BrainFlow Muse Athena implementation: `muse_athena.cpp`
 - Classic Muse timestamp handling: `muse.cpp`
 - Original issue: Timestamp gaps between indices
+
+## Update (2026-12-02): timestamps never move backward
+
+The arrival-time model ported from BrainFlow (`getPacketBaseTimestamp`) had two branches that
+pulled the clock toward the arrival time: "arrival <= last base → return arrival" and
+"arrival earlier than predicted → last + elapsed / nSamples". Because the client stored the
+*first* sample of the previous packet (BrainFlow stores the last one), and because one BLE
+notification often carries several packets that all get the same arrival time, these branches
+regularly produced a base earlier than the previous packet's last sample — timestamps went
+backward on EEG, ACC_GYRO and OPTICAL alike.
+
+Current rules (`period = 1000 / rateHz`):
+
+1. First packet (or after a reset): `arrival - (nSamples - 1) * period`
+2. Clock lags arrival by more than 1 s: resync to `max(arrival - (nSamples - 1) * period, last + nSamples * period)`
+3. Otherwise: `last + nSamples * period` — always nominal spacing
+
+Arrival times, raw packets, battery readings and the default `injectMarker` timestamp now come
+from `performance.timeOrigin + performance.now()` (epoch ms, monotonic, sub-ms) instead of
+`Date.now()`, so OS clock adjustments cannot move them backward either.
+
+Known property: if the virtual clock runs *ahead* of real time (device crystal slightly faster
+than nominal), it is not pulled back, since that would require moving backward. The error is on
+the order of the crystal tolerance (≈0.36 s per hour at 100 ppm).

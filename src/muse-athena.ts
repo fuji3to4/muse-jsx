@@ -170,7 +170,7 @@ export class MuseAthenaClient {
         );
 
         this.rawPackets = merge(controlObservable, sensorObservable).pipe(
-            map((p) => ({ ...p, timestamp: Date.now() })),
+            map((p) => ({ ...p, timestamp: this.nowMs() })),
             share(),
         );
 
@@ -202,6 +202,15 @@ export class MuseAthenaClient {
         );
 
         this.connectionStatus.next(true);
+    }
+
+    /**
+     * Current time in epoch milliseconds from a monotonic clock. Unlike the wall
+     * clock, it never jumps backward when the OS adjusts time (e.g. NTP), and it
+     * has sub-millisecond precision.
+     */
+    private nowMs(): number {
+        return performance.timeOrigin + performance.now();
     }
 
     private resetTimestampState(): void {
@@ -247,7 +256,7 @@ export class MuseAthenaClient {
                 const matchingBlocks = physicalPacket.blocks.filter((block) => block.type === targetType);
                 if (matchingBlocks.length === 0) continue;
 
-                const hostTimestamp = Date.now();
+                const hostTimestamp = this.nowMs();
 
                 for (const block of matchingBlocks) {
                     const { entries, samples, freqHz } = block;
@@ -336,7 +345,7 @@ export class MuseAthenaClient {
         for (const physicalPacket of physicalPackets) {
             const batteryBlock = physicalPacket.blocks.find((block) => block.type === 'BATTERY');
             if (batteryBlock) {
-                return { timestamp: Date.now(), values: batteryBlock.entries[0].data };
+                return { timestamp: this.nowMs(), values: batteryBlock.entries[0].data };
             }
         }
         return null;
@@ -407,7 +416,7 @@ export class MuseAthenaClient {
         return firstValueFrom(merge(jsonResponse$, textResponse$).pipe(take(1))) as Promise<MuseDeviceInfo>;
     }
 
-    async injectMarker(value: string | number, timestamp: number = new Date().getTime()) {
+    async injectMarker(value: string | number, timestamp: number = this.nowMs()) {
         await this.eventMarkers.next({ value, timestamp });
     }
 
