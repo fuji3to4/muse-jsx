@@ -3,6 +3,7 @@ export interface EEGReading {
     electrode: number; // 0 to 4
     timestamp: number; // milliseconds since epoch
     samples: number[]; // 12 samples each time
+    samplePeriodMs?: number; // Athena: estimated device sample period; samples[i] is at timestamp + i * samplePeriodMs
 }
 
 export interface PPGReading {
@@ -65,12 +66,14 @@ export interface AthenaAccGyroSample {
     timestamp: number; // milliseconds since epoch
     acc?: XYZ; // Single ACC sample at 52 Hz
     gyro?: XYZ; // Single GYRO sample at 52 Hz
+    samplePeriodMs?: number; // Athena: estimated device sample period; the i-th reading sharing one timestamp is at timestamp + i * samplePeriodMs
 }
 
 export interface AthenaOpticalReading {
     index: number; // Event index
     timestamp: number; // milliseconds since epoch
     samples: number[]; // 4 optical values at 64 Hz
+    samplePeriodMs?: number; // Athena: estimated device sample period; the i-th reading sharing one timestamp is at timestamp + i * samplePeriodMs
 }
 
 export interface AthenaBatteryData {

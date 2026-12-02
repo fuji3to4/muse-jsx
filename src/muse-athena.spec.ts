@@ -2,6 +2,7 @@ import { TextDecoder as UtilTextDecoder, TextEncoder as UtilTextEncoder } from '
 import { DeviceMock, WebBluetoothMock } from 'web-bluetooth-mock';
 
 import { ATHENA_PRESETS, MuseAthenaClient, channelNames, selectOpticsChannels } from './muse-athena';
+import { zipSamples } from './lib/zip-samples';
 import { MUSE_ATHENA_EEG_SCALE_FACTOR, MUSE_ATHENA_OPTICS_SCALE_FACTOR } from './lib/athena-constants';
 
 declare const global: any;
@@ -168,53 +169,15 @@ describe('MuseAthenaClient', () => {
         }
     });
 
-    describe('getPacketBaseTimestamp', () => {
-        it('backdates from current time on the first packet (last === null)', () => {
-            const client = new MuseAthenaClient() as any;
-            const result = client.getPacketBaseTimestamp(null, 1000, 4, 256);
-            expect(result).toBeCloseTo(1000 - (3 * 1000) / 256, 6);
-        });
-
-        it('returns current time when the clock has not advanced (stale/duplicate)', () => {
-            const client = new MuseAthenaClient() as any;
-            const result = client.getPacketBaseTimestamp(1000, 1000, 4, 256);
-            expect(result).toBe(1000);
-        });
-
-        it('interpolates forward from last timestamp by a full packet worth of samples at the nominal rate', () => {
-            const client = new MuseAthenaClient() as any;
-            // nominal step for a 4-sample packet at 256Hz is (4*1000)/256 ~= 15.6ms
-            const result = client.getPacketBaseTimestamp(1000, 1100, 4, 256);
-            expect(result).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
-        });
-
-        it('spreads evenly across the actual elapsed interval when arrival is faster than nominal', () => {
-            const client = new MuseAthenaClient() as any;
-            // nominal step for a 4-sample packet at 256Hz is (4*1000)/256 ~= 15.6ms, but only 2ms actually elapsed
-            const result = client.getPacketBaseTimestamp(1000, 1002, 4, 256);
-            expect(result).toBeCloseTo(1000 + (1002 - 1000) / 4, 6);
-        });
-
-        it('force-resyncs to current time when the gap since the last packet exceeds 1 second', () => {
-            const client = new MuseAthenaClient() as any;
-            // a 1500ms gap implies a real disconnect/stall, not just BLE jitter -- treat it like a fresh start
-            const result = client.getPacketBaseTimestamp(1000, 2500, 4, 256);
-            expect(result).toBeCloseTo(2500 - (3 * 1000) / 256, 6);
-        });
-    });
-
     describe('timestamp reset lifecycle', () => {
-        it('resets all three timestamp fields to null', () => {
+        it('drops all per-stream clocks on reset', () => {
             const client = new MuseAthenaClient() as any;
-            client.lastEegTimestamp = 123;
-            client.lastAccGyroTimestamp = 456;
-            client.lastOpticalTimestamp = 789;
+            client.clocks.set('EEG', {});
+            client.clocks.set('OPTICAL', {});
 
             client.resetTimestampState();
 
-            expect(client.lastEegTimestamp).toBeNull();
-            expect(client.lastAccGyroTimestamp).toBeNull();
-            expect(client.lastOpticalTimestamp).toBeNull();
+            expect(client.clocks.size).toBe(0);
         });
 
         it('resets all three per-sensor-type index counters to zero', () => {
@@ -389,7 +352,7 @@ describe('MuseAthenaClient', () => {
                 return packet;
             };
 
-            const nowSpy = jest.spyOn(Date, 'now');
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
             try {
                 nowSpy.mockReturnValueOnce(1_000_000);
                 sensorCharacteristic.value = new DataView(buildPacket().buffer);
@@ -442,7 +405,7 @@ describe('MuseAthenaClient', () => {
                 return packet;
             };
 
-            const nowSpy = jest.spyOn(Date, 'now');
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
             try {
                 nowSpy.mockReturnValueOnce(1_000_000);
                 sensorCharacteristic.value = new DataView(buildPacket().buffer);
@@ -458,6 +421,147 @@ describe('MuseAthenaClient', () => {
 
             expect(timestamps).toHaveLength(2);
             expect(timestamps[1]).toBeCloseTo(1_002_000 - 1000 / 256, 6);
+        });
+    });
+
+    describe('monotonic timestamps across streams', () => {
+        // Values mirror SENSOR_CONFIG in lib/athena-parser.ts (not exported).
+        const buildPacket = (tag: number, dataLen: number, packetIndex = 1) => {
+            const packet = new Uint8Array(14 + dataLen);
+            packet[0] = packet.length;
+            packet[1] = packetIndex & 0xff;
+            packet[2] = (packetIndex >> 8) & 0xff;
+            packet[9] = tag;
+            return packet;
+        };
+        const concat = (...packets: Uint8Array[]) => {
+            const out = new Uint8Array(packets.reduce((n, p) => n + p.length, 0));
+            let offset = 0;
+            for (const p of packets) {
+                out.set(p, offset);
+                offset += p.length;
+            }
+            return out;
+        };
+        const connectClient = async () => {
+            const client = new MuseAthenaClient();
+            const service = museDevice.getServiceMock(0xfe8d);
+            const sensorCharacteristic = service.getCharacteristicMock('273e0013-4c4d-454d-96be-f03bac821358');
+            await client.connect();
+            const dispatch = (data: Uint8Array) => {
+                sensorCharacteristic.value = new DataView(data.buffer);
+                sensorCharacteristic.dispatchEvent(new CustomEvent('characteristicvaluechanged'));
+            };
+            return { client, dispatch };
+        };
+
+        afterEach(() => jest.restoreAllMocks());
+
+        it('EEG: two 0x12 packets in one notification (same arrival) yield evenly spaced zipped samples', async () => {
+            const { client, dispatch } = await connectClient();
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
+            const times: number[] = [];
+            zipSamples(client.eegReadings).subscribe((s) => times.push(s.timestamp));
+
+            // nowMs is read once per physical packet, so use persistent values per notification
+            nowSpy.mockReturnValue(1_000_000);
+            dispatch(buildPacket(0x12, 28, 1));
+            // a late bundle of two packets sharing one arrival time (clock behind arrival -> nominal)
+            nowSpy.mockReturnValue(1_000_050);
+            dispatch(concat(buildPacket(0x12, 28, 2), buildPacket(0x12, 28, 3)));
+            nowSpy.mockReturnValue(1_000_060);
+            dispatch(buildPacket(0x12, 28, 4)); // flushes zipSamples' buffer for packet 3
+
+            expect(times).toHaveLength(6);
+            for (let i = 1; i < times.length; i++) {
+                expect(times[i] - times[i - 1]).toBeCloseTo(1000 / 256, 6);
+            }
+        });
+
+        it('OPTICAL: an early-arriving packet does not go backward', async () => {
+            const { client, dispatch } = await connectClient();
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
+            const bases: number[] = [];
+            client.opticalReadings.subscribe((r) => bases.push(r.timestamp));
+
+            nowSpy.mockReturnValueOnce(1_000_031.25);
+            dispatch(buildPacket(0x34, 30, 1));
+            nowSpy.mockReturnValueOnce(1_000_030);
+            dispatch(buildPacket(0x34, 30, 2));
+
+            const unique = [...new Set(bases)];
+            expect(unique).toHaveLength(2);
+            expect(unique[0]).toBeCloseTo(1_000_000, 6);
+            expect(unique[1]).toBeCloseTo(1_000_000 + ((3 * 1000) / 64) * 0.98, 6);
+            expect(unique[1]).toBeGreaterThan(1_000_031.25);
+        });
+
+        it('ACC_GYRO: two 0x47 packets in one notification keep nominal spacing', async () => {
+            const { client, dispatch } = await connectClient();
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
+            const bases: number[] = [];
+            client.accGyroReadings.subscribe((r) => bases.push(r.timestamp));
+
+            nowSpy.mockReturnValue(1_000_000);
+            dispatch(buildPacket(0x47, 36, 1));
+            nowSpy.mockReturnValue(1_000_200);
+            dispatch(concat(buildPacket(0x47, 36, 2), buildPacket(0x47, 36, 3)));
+
+            const unique = [...new Set(bases)];
+            expect(unique).toHaveLength(3);
+            expect(unique[1] - unique[0]).toBeCloseTo((3 * 1000) / 52, 6);
+            expect(unique[2] - unique[1]).toBeCloseTo((3 * 1000) / 52, 6);
+        });
+
+        it('injectMarker defaults to the same clock as sensor data', async () => {
+            const client = new MuseAthenaClient();
+            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(123_456.5);
+            const markers: number[] = [];
+            client.eventMarkers.subscribe((m) => markers.push(m.timestamp));
+
+            await client.injectMarker('x');
+
+            expect(markers).toEqual([123_456.5]);
+        });
+
+        it('cold start backdates over every packet of the stream in the first notification', async () => {
+            const { client, dispatch } = await connectClient();
+            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const bases: number[] = [];
+            client.eegReadings.subscribe((r) => {
+                if (r.electrode === 0) bases.push(r.timestamp);
+            });
+
+            // two 2-sample EEG packets in one notification: the 4th sample was taken by arrival
+            dispatch(concat(buildPacket(0x12, 28, 1), buildPacket(0x12, 28, 2)));
+
+            expect(bases).toHaveLength(2);
+            expect(bases[0]).toBeCloseTo(1_000_000 - (3 * 1000) / 256, 6);
+            expect(bases[1]).toBeCloseTo(1_000_000 - 1000 / 256, 6);
+        });
+
+        it('readings carry the stream clock sample period (nominal until estimated)', async () => {
+            const { client, dispatch } = await connectClient();
+            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const periods: Record<string, number[]> = { eeg: [], optics: [], acc: [] };
+            client.eegReadings.subscribe((r) => periods.eeg.push(r.samplePeriodMs as number));
+            client.opticalReadings.subscribe((r) => periods.optics.push(r.samplePeriodMs as number));
+            client.accGyroReadings.subscribe((r) => periods.acc.push(r.samplePeriodMs as number));
+
+            dispatch(concat(buildPacket(0x12, 28, 1), buildPacket(0x34, 30, 2), buildPacket(0x47, 36, 3)));
+
+            expect(periods.eeg.length).toBeGreaterThan(0);
+            expect(periods.optics.length).toBeGreaterThan(0);
+            expect(periods.acc.length).toBeGreaterThan(0);
+            periods.eeg.forEach((p) => expect(p).toBeCloseTo(1000 / 256, 9));
+            periods.optics.forEach((p) => expect(p).toBeCloseTo(1000 / 64, 9));
+            periods.acc.forEach((p) => expect(p).toBeCloseTo(1000 / 52, 9));
+        });
+
+        it('nowMs reads the wall clock (Date.now) so data, markers and external logs share one time base', () => {
+            const client = new MuseAthenaClient() as any;
+            jest.spyOn(Date, 'now').mockReturnValue(42_000);
+            expect(client.nowMs()).toBe(42_000);
         });
     });
 });
