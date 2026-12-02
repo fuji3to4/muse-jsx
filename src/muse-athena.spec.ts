@@ -175,12 +175,6 @@ describe('MuseAthenaClient', () => {
             expect(result).toBeCloseTo(1000 - (3 * 1000) / 256, 6);
         });
 
-        it('returns current time when the clock has not advanced (stale/duplicate)', () => {
-            const client = new MuseAthenaClient() as any;
-            const result = client.getPacketBaseTimestamp(1000, 1000, 4, 256);
-            expect(result).toBe(1000);
-        });
-
         it('interpolates forward from last timestamp by a full packet worth of samples at the nominal rate', () => {
             const client = new MuseAthenaClient() as any;
             // nominal step for a 4-sample packet at 256Hz is (4*1000)/256 ~= 15.6ms
@@ -188,18 +182,62 @@ describe('MuseAthenaClient', () => {
             expect(result).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
         });
 
-        it('spreads evenly across the actual elapsed interval when arrival is faster than nominal', () => {
-            const client = new MuseAthenaClient() as any;
-            // nominal step for a 4-sample packet at 256Hz is (4*1000)/256 ~= 15.6ms, but only 2ms actually elapsed
-            const result = client.getPacketBaseTimestamp(1000, 1002, 4, 256);
-            expect(result).toBeCloseTo(1000 + (1002 - 1000) / 4, 6);
-        });
-
         it('force-resyncs to current time when the gap since the last packet exceeds 1 second', () => {
             const client = new MuseAthenaClient() as any;
             // a 1500ms gap implies a real disconnect/stall, not just BLE jitter -- treat it like a fresh start
             const result = client.getPacketBaseTimestamp(1000, 2500, 4, 256);
             expect(result).toBeCloseTo(2500 - (3 * 1000) / 256, 6);
+        });
+
+        it('never goes backward when arrival equals or precedes the last base', () => {
+            const client = new MuseAthenaClient() as any;
+            expect(client.getPacketBaseTimestamp(1000, 1000, 4, 256)).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
+            expect(client.getPacketBaseTimestamp(1000, 990, 4, 256)).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
+        });
+
+        it('keeps nominal spacing when a packet arrives early (optics 64Hz x3)', () => {
+            const client = new MuseAthenaClient() as any;
+            // packet0 base 1000 -> its last sample is at 1031.25; packet1 arrives early at 1030
+            expect(client.getPacketBaseTimestamp(1000, 1030, 3, 64)).toBeCloseTo(1046.875, 6);
+        });
+
+        it('resync after a >1s gap is still later than the previous packet', () => {
+            const client = new MuseAthenaClient() as any;
+            const base = client.getPacketBaseTimestamp(1000, 2001.5, 3, 64);
+            expect(base).toBeCloseTo(2001.5 - (2 * 1000) / 64, 6);
+            expect(base).toBeGreaterThanOrEqual(1000 + (3 * 1000) / 64);
+        });
+
+        it('stays monotonic and bounded over 1 hour of jittered 64Hz arrivals', () => {
+            const client = new MuseAthenaClient() as any;
+            const nSamples = 3;
+            const rateHz = 64;
+            const period = 1000 / rateHz;
+            const nPackets = (rateHz * 3600) / nSamples;
+            for (const rateErr of [-100e-6, 0, 100e-6]) {
+                // mulberry32 -- deterministic jitter
+                let seed = 12345;
+                const rand = () => {
+                    seed = (seed + 0x6d2b79f5) | 0;
+                    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+                    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                };
+                const t0 = 1_000_000;
+                let last: number | null = null;
+                let maxError = 0;
+                let monotonic = true;
+                for (let k = 0; k < nPackets; k++) {
+                    const trueBase = t0 + (k * nSamples * period) / (1 + rateErr);
+                    const arrival = trueBase + (nSamples - 1) * period + rand() * 50;
+                    const base: number = client.getPacketBaseTimestamp(last, arrival, nSamples, rateHz);
+                    if (last !== null && base < last + nSamples * period - 1e-9) monotonic = false;
+                    maxError = Math.max(maxError, Math.abs(base - trueBase));
+                    last = base;
+                }
+                expect(monotonic).toBe(true);
+                expect(maxError).toBeLessThan(1000);
+            }
         });
     });
 

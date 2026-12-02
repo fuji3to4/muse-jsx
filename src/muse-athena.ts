@@ -213,29 +213,30 @@ export class MuseAthenaClient {
         this.opticalIndexCounter = 0;
     }
 
+    /**
+     * Timestamp of the first sample of a packet. Advances at the nominal rate
+     * (lastTimestamp + nSamples / rateHz) and never moves backward: several packets
+     * often arrive in one BLE notification with the same arrival time, so arrival
+     * time cannot be used to pull the clock back. Only when the clock lags real
+     * arrival by more than 1 second (a stall, dropped data) does it resync to real
+     * time -- and even then it stays after the previous packet.
+     */
     private getPacketBaseTimestamp(
         lastTimestamp: number | null,
         currentTimestamp: number,
         nSamples: number,
         rateHz: number,
     ): number {
-        // A gap this large implies a real stall/disconnect rather than routine BLE
-        // jitter -- resync to real time instead of dragging a stale virtual clock forward.
-        if (lastTimestamp !== null && currentTimestamp - lastTimestamp > 1000) {
-            lastTimestamp = null;
-        }
+        const period = 1000 / rateHz;
+        const backdated = currentTimestamp - (nSamples - 1) * period;
         if (lastTimestamp === null) {
-            return currentTimestamp - ((nSamples - 1) * 1000) / rateHz;
+            return backdated;
         }
-        if (currentTimestamp <= lastTimestamp) {
-            return currentTimestamp;
+        const next = lastTimestamp + nSamples * period;
+        if (currentTimestamp - lastTimestamp > 1000) {
+            return Math.max(backdated, next);
         }
-        const predicted = lastTimestamp + (nSamples * 1000) / rateHz;
-        if (predicted <= currentTimestamp) {
-            return predicted;
-        }
-        const step = (currentTimestamp - lastTimestamp) / nSamples;
-        return lastTimestamp + step;
+        return next;
     }
 
     private parseAthenaPacketForType<T>(packet: Uint8Array, targetType: string): Observable<T> {
