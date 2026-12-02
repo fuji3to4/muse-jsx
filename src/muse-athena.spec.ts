@@ -192,14 +192,57 @@ describe('MuseAthenaClient', () => {
 
         it('never goes backward when arrival equals or precedes the last base', () => {
             const client = new MuseAthenaClient() as any;
-            expect(client.getPacketBaseTimestamp(1000, 1000, 4, 256)).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
-            expect(client.getPacketBaseTimestamp(1000, 990, 4, 256)).toBeCloseTo(1000 + (4 * 1000) / 256, 6);
+            const prevLastSample = 1000 + (3 * 1000) / 256;
+            for (const arrival of [1000, 990]) {
+                const base = client.getPacketBaseTimestamp(1000, arrival, 4, 256);
+                expect(base).toBeGreaterThan(prevLastSample);
+                // clock is ahead of arrival -> packet step shrinks by 2% to slew back toward real time
+                expect(base).toBeCloseTo(1000 + ((4 * 1000) / 256) * 0.98, 6);
+            }
         });
 
-        it('keeps nominal spacing when a packet arrives early (optics 64Hz x3)', () => {
+        it('slews (2% shorter step) instead of jumping back when a packet arrives early (optics 64Hz x3)', () => {
             const client = new MuseAthenaClient() as any;
             // packet0 base 1000 -> its last sample is at 1031.25; packet1 arrives early at 1030
-            expect(client.getPacketBaseTimestamp(1000, 1030, 3, 64)).toBeCloseTo(1046.875, 6);
+            const base = client.getPacketBaseTimestamp(1000, 1030, 3, 64);
+            expect(base).toBeCloseTo(1000 + 46.875 * 0.98, 6);
+            expect(base).toBeGreaterThan(1031.25);
+        });
+
+        it('keeps exact nominal spacing while the clock is behind arrival', () => {
+            const client = new MuseAthenaClient() as any;
+            // next packet's last sample would be 1000 + 5 * 15.625 = 1078.125 <= arrival 1080
+            expect(client.getPacketBaseTimestamp(1000, 1080, 3, 64)).toBeCloseTo(1046.875, 6);
+        });
+
+        it('recovers real time after a buffered burst following a 1.5s stall', () => {
+            const client = new MuseAthenaClient() as any;
+            const nSamples = 2;
+            const rateHz = 256;
+            const period = 1000 / rateHz;
+            const step = nSamples * period;
+            const latency = 20;
+            const t0 = 1_000_000;
+            const stallStart = t0 + 10_000;
+            const stallEnd = stallStart + 1500;
+            let last: number | null = null;
+            let prevLastSample = -Infinity;
+            let errorAt2MinAfter = NaN;
+            for (let k = 0; k * step < 200_000; k++) {
+                const trueBase = t0 + k * step;
+                const sampledAt = trueBase + (nSamples - 1) * period;
+                // packets sampled during the stall are buffered and delivered together at its end
+                const arrival = sampledAt >= stallStart && sampledAt < stallEnd ? stallEnd : sampledAt + latency;
+                const base: number = client.getPacketBaseTimestamp(last, arrival, nSamples, rateHz);
+                expect(base).toBeGreaterThan(prevLastSample);
+                expect(Math.abs(base - trueBase)).toBeLessThan(1600);
+                if (Number.isNaN(errorAt2MinAfter) && trueBase >= stallEnd + 120_000) {
+                    errorAt2MinAfter = base - trueBase;
+                }
+                prevLastSample = base + (nSamples - 1) * period;
+                last = base;
+            }
+            expect(Math.abs(errorAt2MinAfter)).toBeLessThan(50);
         });
 
         it('resync after a >1s gap is still later than the previous packet', () => {
@@ -232,12 +275,13 @@ describe('MuseAthenaClient', () => {
                     const trueBase = t0 + (k * nSamples * period) / (1 + rateErr);
                     const arrival = trueBase + (nSamples - 1) * period + rand() * 50;
                     const base: number = client.getPacketBaseTimestamp(last, arrival, nSamples, rateHz);
-                    if (last !== null && base < last + nSamples * period - 1e-9) monotonic = false;
+                    if (last !== null && base < last + nSamples * period * 0.98 - 1e-9) monotonic = false;
                     maxError = Math.max(maxError, Math.abs(base - trueBase));
                     last = base;
                 }
                 expect(monotonic).toBe(true);
-                expect(maxError).toBeLessThan(1000);
+                // -100ppm: clock falls behind ~360ms/h (only corrected by the 1s resync) + 50ms jitter
+                expect(maxError).toBeLessThan(450);
             }
         });
     });
@@ -535,14 +579,20 @@ describe('MuseAthenaClient', () => {
 
         it('EEG: two 0x12 packets in one notification (same arrival) yield evenly spaced zipped samples', async () => {
             const { client, dispatch } = await connectClient();
-            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
             const times: number[] = [];
             zipSamples(client.eegReadings).subscribe((s) => times.push(s.timestamp));
 
-            dispatch(concat(buildPacket(0x12, 28, 1), buildPacket(0x12, 28, 2)));
-            dispatch(buildPacket(0x12, 28, 3)); // flushes zipSamples' buffer for packet 2
+            // nowMs is read once per physical packet, so use persistent values per notification
+            nowSpy.mockReturnValue(1_000_000);
+            dispatch(buildPacket(0x12, 28, 1));
+            // a late bundle of two packets sharing one arrival time (clock behind arrival -> nominal)
+            nowSpy.mockReturnValue(1_000_050);
+            dispatch(concat(buildPacket(0x12, 28, 2), buildPacket(0x12, 28, 3)));
+            nowSpy.mockReturnValue(1_000_060);
+            dispatch(buildPacket(0x12, 28, 4)); // flushes zipSamples' buffer for packet 3
 
-            expect(times).toHaveLength(4);
+            expect(times).toHaveLength(6);
             for (let i = 1; i < times.length; i++) {
                 expect(times[i] - times[i - 1]).toBeCloseTo(1000 / 256, 6);
             }
@@ -562,20 +612,25 @@ describe('MuseAthenaClient', () => {
             const unique = [...new Set(bases)];
             expect(unique).toHaveLength(2);
             expect(unique[0]).toBeCloseTo(1_000_000, 6);
-            expect(unique[1]).toBeCloseTo(1_000_000 + (3 * 1000) / 64, 6);
+            expect(unique[1]).toBeCloseTo(1_000_000 + ((3 * 1000) / 64) * 0.98, 6);
+            expect(unique[1]).toBeGreaterThan(1_000_031.25);
         });
 
         it('ACC_GYRO: two 0x47 packets in one notification keep nominal spacing', async () => {
             const { client, dispatch } = await connectClient();
-            jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs').mockReturnValue(1_000_000);
+            const nowSpy = jest.spyOn(MuseAthenaClient.prototype as any, 'nowMs');
             const bases: number[] = [];
             client.accGyroReadings.subscribe((r) => bases.push(r.timestamp));
 
-            dispatch(concat(buildPacket(0x47, 36, 1), buildPacket(0x47, 36, 2)));
+            nowSpy.mockReturnValue(1_000_000);
+            dispatch(buildPacket(0x47, 36, 1));
+            nowSpy.mockReturnValue(1_000_200);
+            dispatch(concat(buildPacket(0x47, 36, 2), buildPacket(0x47, 36, 3)));
 
             const unique = [...new Set(bases)];
-            expect(unique).toHaveLength(2);
+            expect(unique).toHaveLength(3);
             expect(unique[1] - unique[0]).toBeCloseTo((3 * 1000) / 52, 6);
+            expect(unique[2] - unique[1]).toBeCloseTo((3 * 1000) / 52, 6);
         });
 
         it('injectMarker defaults to the same clock as sensor data', async () => {
@@ -587,6 +642,12 @@ describe('MuseAthenaClient', () => {
             await client.injectMarker('x');
 
             expect(markers).toEqual([123_456.5]);
+        });
+
+        it('nowMs reads the wall clock (Date.now) so data, markers and external logs share one time base', () => {
+            const client = new MuseAthenaClient() as any;
+            jest.spyOn(Date, 'now').mockReturnValue(42_000);
+            expect(client.nowMs()).toBe(42_000);
         });
     });
 });

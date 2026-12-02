@@ -140,12 +140,19 @@ Current rules (`period = 1000 / rateHz`):
 
 1. First packet (or after a reset): `arrival - (nSamples - 1) * period`
 2. Clock lags arrival by more than 1 s: resync to `max(arrival - (nSamples - 1) * period, last + nSamples * period)`
-3. Otherwise: `last + nSamples * period` — always nominal spacing
+3. Clock ahead of arrival (the packet's last sample, `next + (nSamples - 1) * period`, would be
+   later than its arrival): `last + nSamples * period * 0.98` — the step is 2% shorter, so the
+   clock slews back toward real time (~20 ms per second) without moving backward. This happens
+   after a buffered burst following a stall, or when the first packet arrived with high latency.
+4. Otherwise: `last + nSamples * period` — exact nominal spacing
 
-Arrival times, raw packets, battery readings and the default `injectMarker` timestamp now come
-from `performance.timeOrigin + performance.now()` (epoch ms, monotonic, sub-ms) instead of
-`Date.now()`, so OS clock adjustments cannot move them backward either.
+Sample spacing never comes from arrival time. Arrival time (`Date.now()`, read through the
+private `nowMs()`) only anchors the start and keeps the clock near real time. Data, the default
+`injectMarker` timestamp and the classic `MuseClient` therefore share the wall clock.
 
-Known property: if the virtual clock runs *ahead* of real time (device crystal slightly faster
-than nominal), it is not pulled back, since that would require moving backward. The error is on
-the order of the crystal tolerance (≈0.36 s per hour at 100 ppm).
+Known properties:
+
+- While slewing, the gap between the last sample of one packet and the first of the next is
+  `(1 - 0.02 * nSamples) * period` (e.g. 0.96 period for EEG, 0.94 for optics).
+- A clock that lags real time (device crystal slower than nominal) is only corrected by the 1 s
+  resync: about 0.36 s per hour at 100 ppm, a few ms over a few minutes.
