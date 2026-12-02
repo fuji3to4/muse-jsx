@@ -8,5 +8,4 @@ dist-demo
 .DS_Store
 coverage
 .worktrees/
-docs/*/
 muse-jsx.code-workspace
